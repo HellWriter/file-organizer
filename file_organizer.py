@@ -10,7 +10,6 @@ When frozen with PyInstaller (--onefile --noconsole), double-clicking the
 """
 
 import os
-import shutil
 import sys
 from pathlib import Path
 
@@ -28,6 +27,82 @@ FILE_CATEGORIES = {
 
 IS_FROZEN = getattr(sys, "frozen", False)
 
+# Files that must never be moved (compared case-insensitively).
+PROTECTED_FILENAMES = {"desktop.ini", "thumbs.db"}
+
+# Windows file attribute flags (stat.FILE_ATTRIBUTE_*), kept local for clarity.
+_ATTR_HIDDEN = 0x2
+_ATTR_SYSTEM = 0x4
+_ATTR_REPARSE_POINT = 0x400
+
+
+class UnsafeTargetError(ValueError):
+    """Raised when the selected folder is a drive root or protected OS folder."""
+
+
+def _norm(path):
+    return os.path.normcase(os.path.realpath(path))
+
+
+def protected_dirs():
+    """OS folders that must never be organized (nor anything inside them)."""
+    candidates = [
+        os.environ.get("SystemRoot"),
+        os.environ.get("windir"),
+        os.environ.get("ProgramFiles"),
+        os.environ.get("ProgramFiles(x86)"),
+        os.environ.get("ProgramW6432"),
+        os.environ.get("ProgramData"),
+        os.environ.get("APPDATA"),
+        os.environ.get("LOCALAPPDATA"),
+        str(Path.home() / "AppData"),
+    ]
+    drive = os.environ.get("SystemDrive", "C:") + os.sep
+    for name in ("Windows", "Program Files", "Program Files (x86)", "ProgramData"):
+        candidates.append(os.path.join(drive, name))
+    return {_norm(p) for p in candidates if p}
+
+
+def check_target_safe(folder):
+    """Raise UnsafeTargetError for drive roots and protected OS folders.
+
+    The path is fully resolved first, so symlinks/junctions pointing into a
+    protected location are caught as well.
+    """
+    resolved = _norm(folder)
+    if os.path.dirname(resolved) == resolved or Path(resolved).parent == Path(resolved):
+        raise UnsafeTargetError(f"Refusing to organize a drive root: {folder}")
+    if "appdata" in (part.lower() for part in Path(resolved).parts):
+        raise UnsafeTargetError(f"Refusing to organize an AppData folder: {folder}")
+    for protected in protected_dirs():
+        if resolved == protected or resolved.startswith(protected.rstrip(os.sep) + os.sep):
+            raise UnsafeTargetError(f"Refusing to organize a protected system folder: {folder}")
+
+
+def is_link_or_junction(path):
+    """True for symlinks, junctions and other reparse points."""
+    if os.path.islink(path):
+        return True
+    is_junction = getattr(os.path, "isjunction", None)  # Python 3.12+
+    if is_junction and is_junction(path):
+        return True
+    try:
+        attrs = getattr(os.lstat(path), "st_file_attributes", 0)
+    except OSError:
+        return False
+    return bool(attrs & _ATTR_REPARSE_POINT)
+
+
+def is_hidden_or_system(path):
+    name = os.path.basename(path)
+    if name.startswith(".") or name.lower() in PROTECTED_FILENAMES:
+        return True
+    try:
+        attrs = getattr(os.lstat(path), "st_file_attributes", 0)
+    except OSError:
+        return True  # can't inspect it -> don't touch it
+    return bool(attrs & (_ATTR_HIDDEN | _ATTR_SYSTEM))
+
 
 def app_dir():
     """Folder containing the running program (never relies on __file__ when frozen)."""
@@ -37,10 +112,10 @@ def app_dir():
 
 
 def self_paths():
-    """Absolute paths of the running program, so it never moves itself."""
-    paths = {os.path.normcase(os.path.abspath(sys.executable))} if IS_FROZEN else set()
+    """Resolved paths of the running program, so it never moves itself."""
+    paths = {_norm(sys.executable)}
     if not IS_FROZEN:
-        paths.add(os.path.normcase(os.path.abspath(__file__)))
+        paths.add(_norm(os.path.abspath(__file__)))
     return paths
 
 
@@ -50,18 +125,35 @@ def log(message):
         print(message)
 
 
-def unique_destination(dest_dir, name):
-    """Return a non-existing path in dest_dir, adding ' (n)' if the name is taken."""
-    candidate = dest_dir / name
-    if not candidate.exists():
-        return candidate
+def _candidate_names(name):
+    yield name
     stem, suffix = Path(name).stem, Path(name).suffix
     counter = 1
     while True:
-        candidate = dest_dir / f"{stem} ({counter}){suffix}"
-        if not candidate.exists():
-            return candidate
+        yield f"{stem} ({counter}){suffix}"
         counter += 1
+
+
+def safe_move(src, dest_dir):
+    """Move src into dest_dir without ever overwriting an existing file.
+
+    Duplicates are renamed to 'name (1).ext', 'name (2).ext', ... The move is
+    a no-overwrite rename (atomic on the same volume), so a file created by
+    another process between the check and the move is never clobbered.
+    """
+    for candidate_name in _candidate_names(src.name):
+        destination = dest_dir / candidate_name
+        if os.path.lexists(destination):
+            continue
+        try:
+            if os.name == "nt":
+                os.rename(src, destination)  # fails if destination exists
+            else:
+                os.link(src, destination)  # fails if destination exists
+                os.unlink(src)
+            return destination
+        except FileExistsError:
+            continue
 
 
 def organize_folder(target_path):
@@ -75,16 +167,27 @@ def organize_folder(target_path):
     if not folder.is_dir():
         raise NotADirectoryError(f"Directory not found: {folder}")
 
+    check_target_safe(folder)
+
     excluded = self_paths()
     moved_count = 0
     errors = []
 
     for item in folder.iterdir():
-        if item.is_dir():
+        # Check links first: is_dir()/is_file() would follow them.
+        if is_link_or_junction(item):
+            log(f"Skipped '{item.name}' (symlink/junction)")
             continue
 
-        if os.path.normcase(os.path.abspath(item)) in excluded:
+        if not item.is_file():
+            continue
+
+        if _norm(item) in excluded:
             log(f"Skipped '{item.name}' (running program)")
+            continue
+
+        if is_hidden_or_system(item):
+            log(f"Skipped '{item.name}' (hidden/system file)")
             continue
 
         file_ext = item.suffix.lower()
@@ -99,9 +202,10 @@ def organize_folder(target_path):
 
         try:
             dest_dir = folder / category
+            if is_link_or_junction(dest_dir):
+                raise OSError(f"'{category}' is a symlink/junction; refusing to write through it")
             dest_dir.mkdir(exist_ok=True)
-            destination = unique_destination(dest_dir, item.name)
-            shutil.move(str(item), str(destination))
+            destination = safe_move(item, dest_dir)
             log(f"Moved '{item.name}' -> '{category}/{destination.name}'")
             moved_count += 1
         except OSError as exc:
@@ -128,6 +232,12 @@ def run_gui():
         )
         if not selected:
             return 0
+
+        try:
+            check_target_safe(selected)
+        except UnsafeTargetError as exc:
+            messagebox.showerror("Auto File Organizer", str(exc), parent=root)
+            return 1
 
         if not messagebox.askyesno(
             "Auto File Organizer",
@@ -161,7 +271,7 @@ def run_gui():
 def run_cli(target):
     try:
         moved, errors = organize_folder(target)
-    except NotADirectoryError as exc:
+    except (NotADirectoryError, UnsafeTargetError) as exc:
         log(str(exc))
         return 1
     log(f"Done. {moved} file(s) moved, {len(errors)} error(s).")
