@@ -13,7 +13,7 @@ A sleek, Python-based desktop application built with `customtkinter` that automa
 
 ## Requirements
 
-- Python 3.7 or higher
+- Python 3.8 or higher
 - `customtkinter`
 
 ## Installation
@@ -23,3 +23,36 @@ A sleek, Python-based desktop application built with `customtkinter` that automa
 3. Install the required dependency by running:
    ```bash
    pip install customtkinter
+   ```
+4. Launch the full GUI app:
+   ```bash
+   python app.py
+   ```
+
+## Lightweight Organizer (`file_organizer.py`)
+
+A standard-library-only version that moves files into category folders (`Images`, `Documents`, `Audio`, `Videos`, `Archives`, `Code`, `Executables`, `Others`). Files whose names already exist in the target folder are renamed to `name (1).ext` instead of being overwritten, and the running script/executable never moves itself.
+
+### Run the Python script
+
+```bash
+python file_organizer.py              # organize your Downloads folder
+python file_organizer.py "D:\Messy"   # organize a specific folder
+python file_organizer.py --gui        # choose the folder with a dialog
+```
+
+### Use the portable Windows `.exe`
+
+1. Download `file_organizer.exe` from the [Releases](https://github.com/HellWriter/file-organizer/releases) page, or build it yourself (below).
+2. Double-click it (no Python or terminal required).
+3. Pick the folder to organize, confirm, and a pop-up shows how many files were moved.
+
+### Build the `.exe` yourself
+
+```bash
+pip install pyinstaller
+pyinstaller --onefile --noconsole --clean file_organizer.py
+```
+
+The executable is created at `dist/file_organizer.exe`.
+
